@@ -2,7 +2,7 @@ const express = require('express');
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 
-// CORS para todo
+// CORS
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Headers', 'Content-Type');
@@ -11,58 +11,69 @@ app.use((req, res, next) => {
   next();
 });
 
-// Almacenamiento en memoria (se limpia al reiniciar el server)
-// Para producción usar Redis o una DB
-const sessions = new Map(); // sessionId -> { code, createdAt, results }
+// ─── Upstash Redis REST API ───────────────────────────────────────────────────
+const REDIS_URL   = process.env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 
-// ==========================================
-// ENDPOINTS PARA LA APP DEL STAFF
-// ==========================================
+async function redisSet(key, value, exSeconds) {
+  await fetch(`${REDIS_URL}/set/${encodeURIComponent(key)}/${encodeURIComponent(JSON.stringify(value))}/ex/${exSeconds}`, {
+    headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
+  });
+}
 
-// Crear sesión (el staff genera link)
-app.post('/session', (req, res) => {
-  const { sessionId, code } = req.body;
+async function redisGet(key) {
+  const res = await fetch(`${REDIS_URL}/get/${encodeURIComponent(key)}`, {
+    headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
+  });
+  const data = await res.json();
+  return data.result ? JSON.parse(decodeURIComponent(data.result)) : null;
+}
+
+async function redisDel(key) {
+  await fetch(`${REDIS_URL}/del/${encodeURIComponent(key)}`, {
+    headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
+  });
+}
+
+// ─── STAFF ENDPOINTS ──────────────────────────────────────────────────────────
+
+// Crear sesión
+app.post('/session', async (req, res) => {
+  const { sessionId, code, game } = req.body;
   if (!sessionId || !code) return res.status(400).json({ error: 'Faltan datos' });
 
-  sessions.set(sessionId, {
+  await redisSet(`session:${sessionId}`, {
     code,
+    game: game || 'fivem',
     createdAt: Date.now(),
     results: null,
-    status: 'waiting' // waiting | complete
-  });
-
-  // Limpiar después de 1 hora
-  setTimeout(() => sessions.delete(sessionId), 60 * 60 * 1000);
+    status: 'waiting'
+  }, 60 * 60); // expira en 1 hora
 
   res.json({ ok: true });
 });
 
 // Consultar resultados (staff hace polling)
-app.get('/results/:sessionId', (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+app.get('/results/:sessionId', async (req, res) => {
+  const session = await redisGet(`session:${req.params.sessionId}`);
   if (!session) return res.status(404).json({ error: 'Sesión no encontrada' });
 
-  if (!session.results) {
-    return res.json({ status: 'waiting' });
-  }
-
+  if (!session.results) return res.json({ status: 'waiting' });
   res.json({ status: 'complete', data: session.results });
 });
 
-// ==========================================
-// ENDPOINTS PARA EL CLIENTE (.EXE del usuario)
-// ==========================================
+// ─── CLIENT ENDPOINTS ─────────────────────────────────────────────────────────
 
 // Verificar código
-app.post('/verify', (req, res) => {
+app.post('/verify', async (req, res) => {
   const { code, sessionId } = req.body;
-  const session = sessions.get(sessionId);
+  const session = await redisGet(`session:${sessionId}`);
 
   if (!session) return res.json({ valid: false, reason: 'Sesión expirada o inválida' });
 
   // Expirar sesiones de más de 30 minutos
   if (Date.now() - session.createdAt > 30 * 60 * 1000) {
-    sessions.delete(sessionId);
+    await redisDel(`session:${sessionId}`);
     return res.json({ valid: false, reason: 'Sesión expirada' });
   }
 
@@ -74,18 +85,19 @@ app.post('/verify', (req, res) => {
 });
 
 // Recibir resultados del escaneo
-app.post('/submit/:sessionId', (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+app.post('/submit/:sessionId', async (req, res) => {
+  const session = await redisGet(`session:${req.params.sessionId}`);
   if (!session) return res.status(404).json({ error: 'Sesión no encontrada' });
 
   session.results = req.body;
   session.status = 'complete';
+  await redisSet(`session:${req.params.sessionId}`, session, 60 * 60);
 
   res.json({ ok: true });
 });
 
 // Health check
-app.get('/', (req, res) => res.json({ status: 'KMR Relay OK', sessions: sessions.size }));
+app.get('/', (req, res) => res.json({ status: 'KMR Relay OK', redis: !!REDIS_URL }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`KMR Relay corriendo en puerto ${PORT}`));
